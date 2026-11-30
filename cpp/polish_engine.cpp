@@ -89,6 +89,44 @@ std::string trim_ws(const std::string &s) {
     return s.substr(a, b - a);
 }
 
+// Drop a leading <glossary>...</glossary> block so guardrail length checks and
+// the fallback text only see the spoken ASR transcript, not the term list.
+std::string strip_glossary_block(const std::string &s) {
+    const std::string open_tag = "<glossary>";
+    const std::string close_tag = "</glossary>";
+    const size_t open = s.find(open_tag);
+    if (open == std::string::npos) return s;
+    const size_t close = s.find(close_tag, open + open_tag.size());
+    if (close == std::string::npos) return s;
+    return trim_ws(s.substr(0, open) + s.substr(close + close_tag.size()));
+}
+
+// Canonical terms listed in a <glossary> block, one per "- Term（aliases）" line.
+// Replacing a spoken alias with its term can lengthen the output, so the
+// over_expand check adds these lengths as slack.
+std::vector<std::string> glossary_terms(const std::string &s) {
+    std::vector<std::string> terms;
+    const size_t open = s.find("<glossary>");
+    if (open == std::string::npos) return terms;
+    const size_t close = s.find("</glossary>", open);
+    if (close == std::string::npos) return terms;
+    const std::string body = s.substr(open + 10, close - open - 10);
+    size_t pos = 0;
+    while (pos < body.size()) {
+        size_t eol = body.find('\n', pos);
+        if (eol == std::string::npos) eol = body.size();
+        std::string line = trim_ws(body.substr(pos, eol - pos));
+        pos = eol + 1;
+        if (line.rfind("- ", 0) != 0) continue;
+        line = line.substr(2);
+        size_t cut = line.find("\xEF\xBC\x88");  // full-width "（"
+        cut = std::min(cut, line.find('('));
+        std::string term = trim_ws(line.substr(0, cut));
+        if (!term.empty()) terms.push_back(term);
+    }
+    return terms;
+}
+
 // Minimal JSON string extractor for dictionary.json format:
 // { "cat": [ ["Canonical", ["alias1", "alias2"]], ... ] }
 void parse_dictionary_json(const std::string &text, std::vector<AliasRule> &rules) {
@@ -728,7 +766,12 @@ PolishMetrics PolishEngine::polish(const std::string &asr_text, int32_t max_toke
 
     // Circuit-breaker guardrail (matches polish_gateway.py)
     if (cfg_.enable_guardrail) {
-        const size_t asr_cp = utf8_codepoint_count(pre_text);
+        const std::string spoken_text = strip_glossary_block(pre_text);
+        const size_t asr_cp = utf8_codepoint_count(spoken_text);
+        size_t glossary_slack = 0;
+        for (const std::string &term : glossary_terms(pre_text)) {
+            glossary_slack += utf8_codepoint_count(term);
+        }
         const size_t out_cp = utf8_codepoint_count(out);
         if (out.empty()) {
             m.fallback_reason = "empty_output";
@@ -736,14 +779,14 @@ PolishMetrics PolishEngine::polish(const std::string &asr_text, int32_t max_toke
             m.fallback_reason = "runaway_max_tokens";
         } else if (out.find("<think>") != std::string::npos || out.find("</think>") != std::string::npos) {
             m.fallback_reason = "think_tag_leak";
-        } else if (out_cp > std::max<size_t>(30, static_cast<size_t>(asr_cp * 1.5))) {
+        } else if (out_cp > std::max<size_t>(30, static_cast<size_t>(asr_cp * 1.5)) + glossary_slack) {
             m.fallback_reason = "over_expand";
         } else if (asr_cp >= 40 && out_cp < static_cast<size_t>(asr_cp * 0.55)) {
             m.fallback_reason = "under_drop";
         }
         if (!m.fallback_reason.empty()) {
             m.fell_back = true;
-            out = deterministic_fallback(pre_text);
+            out = deterministic_fallback(spoken_text);
         }
     }
     m.post_ms = elapsed_ms(t_post);
