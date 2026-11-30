@@ -5,15 +5,13 @@
 #include <utility>
 #include <vector>
 
-struct llama_model;
-struct llama_context;
-struct llama_vocab;
-struct llama_sampler;
+#include "llama.h"
 
 namespace voxt {
 
 struct AliasRule {
     std::string alias;
+    std::string alias_lower;
     std::string canonical;
     bool short_ascii = false;
 };
@@ -49,6 +47,10 @@ struct PolishMetrics {
     int32_t draft_accepted = 0;
     double prefill_ms = 0.0;
     double decode_ms = 0.0;
+    double decode_llama_ms = 0.0;
+    double sample_ms = 0.0;
+    double draft_ms = 0.0;
+    double post_ms = 0.0;
     double total_ms = 0.0;
     double gen_tok_s = 0.0;
 };
@@ -72,10 +74,7 @@ public:
 
     int32_t system_prompt_tokens() const { return static_cast<int32_t>(sys_tokens_.size()); }
     size_t alias_rule_count() const { return alias_rules_.size(); }
-    void set_spec(bool enabled, int32_t draft_max = 6) {
-        cfg_.enable_spec = enabled;
-        cfg_.draft_max = draft_max;
-    }
+    void set_spec(bool enabled, int32_t draft_max = 6);
     void set_lcp_reuse(bool enabled) { cfg_.enable_lcp_reuse = enabled; }
 
     // Text utilities (exposed for testing & server).
@@ -87,18 +86,26 @@ public:
 private:
     std::vector<int32_t> tokenize(const std::string &text, bool parse_special) const;
     std::string token_to_piece(int32_t tok) const;
+    int32_t sample_greedy_direct(int32_t logits_idx) const;
     void load_dictionary(const std::string &path);
     void init_pinned_system_kv();
-    std::vector<int32_t> draft_ngram_simple(
+    std::vector<int32_t> draft_ngram_cursor(
         const std::vector<int32_t> &source_tokens,
-        int32_t last_tok,
-        int32_t max_draft) const;
+        const std::vector<int32_t> &generated,
+        int32_t max_draft,
+        int32_t &cursor) const;
 
     EngineConfig cfg_;
     llama_model *model_ = nullptr;
     llama_context *ctx_ = nullptr;
     const llama_vocab *vocab_ = nullptr;
-    llama_sampler *sampler_ = nullptr;
+    int32_t n_vocab_ = 0;
+
+    llama_batch prefill_batch_{};
+    llama_batch step_batch_{};
+    llama_batch ping_batch_{};
+    int32_t step_batch_cap_ = 0;
+    bool batches_initialized_ = false;
 
     std::vector<int32_t> sys_tokens_;
     std::vector<int32_t> suffix_tokens_;

@@ -2,7 +2,9 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -10,9 +12,11 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <numeric>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -142,12 +146,139 @@ bool unwrap_utter_input(std::string &text) {
     return false;
 }
 
-void send_all(int fd, const std::string &data) {
+bool send_all(int fd, const std::string &data) {
     size_t sent = 0;
     while (sent < data.size()) {
         ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, 0);
-        if (n <= 0) break;
+        if (n <= 0) return false;
         sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+void handle_client(int cli, voxt::PolishEngine &engine, std::mutex &engine_mu) {
+    int nodelay = 1;
+    ::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    timeval tv{};
+    tv.tv_sec = 30;
+    tv.tv_usec = 0;
+    ::setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    std::string buf_acc;
+    char buf[8192];
+
+    while (true) {
+        size_t header_end = buf_acc.find("\r\n\r\n");
+        while (header_end == std::string::npos) {
+            ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
+            if (n <= 0) {
+                ::close(cli);
+                return;
+            }
+            buf_acc.append(buf, static_cast<size_t>(n));
+            header_end = buf_acc.find("\r\n\r\n");
+        }
+
+        std::string hdrs_raw = buf_acc.substr(0, header_end);
+        std::string hdrs_lower = hdrs_raw;
+        for (char &c : hdrs_lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+        size_t content_len = 0;
+        size_t cl = hdrs_lower.find("content-length:");
+        if (cl != std::string::npos) {
+            content_len = static_cast<size_t>(std::strtoull(hdrs_lower.c_str() + cl + 15, nullptr, 10));
+        }
+        const bool client_close = (hdrs_lower.find("connection: close") != std::string::npos);
+
+        const size_t total_req_bytes = header_end + 4 + content_len;
+        while (buf_acc.size() < total_req_bytes) {
+            ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
+            if (n <= 0) {
+                ::close(cli);
+                return;
+            }
+            buf_acc.append(buf, static_cast<size_t>(n));
+        }
+
+        const std::string first_line = hdrs_raw.substr(0, hdrs_raw.find("\r\n"));
+        const std::string body = buf_acc.substr(header_end + 4, content_len);
+        buf_acc.erase(0, total_req_bytes);
+
+        const std::string conn_hdr = client_close
+            ? "Connection: close\r\n\r\n"
+            : "Connection: keep-alive\r\nKeep-Alive: timeout=30\r\n\r\n";
+
+        bool ok = true;
+        if (first_line.rfind("GET /health", 0) == 0) {
+            const std::string payload = "{\"status\":\"ok\",\"engine\":\"voxt_polish_cpp\"}";
+            const std::string resp =
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                std::to_string(payload.size()) + "\r\n" + conn_hdr + payload;
+            ok = send_all(cli, resp);
+        } else if (first_line.rfind("POST /completion", 0) == 0) {
+            {
+                std::lock_guard<std::mutex> lock(engine_mu);
+                engine.keepwarm_ping();
+            }
+            const std::string payload = "{\"content\":\"ok\",\"stop\":true}";
+            const std::string resp =
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                std::to_string(payload.size()) + "\r\n" + conn_hdr + payload;
+            ok = send_all(cli, resp);
+        } else if (first_line.rfind("POST /v1/chat/completions", 0) == 0) {
+            std::string user_text = extract_last_user_content(body);
+            bool utter_xml = unwrap_utter_input(user_text);
+            bool want_stream = (body.find("\"stream\":true") != std::string::npos ||
+                                body.find("\"stream\": true") != std::string::npos);
+
+            voxt::PolishMetrics m;
+            {
+                std::lock_guard<std::mutex> lock(engine_mu);
+                m = engine.polish(user_text);
+            }
+            std::string content = utter_xml ? ("<output>" + m.output + "</output>") : m.output;
+
+            if (want_stream) {
+                std::ostringstream sse;
+                sse << "data: {\"id\":\"voxt-cpp\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\""
+                    << json_escape(content)
+                    << "\"},\"finish_reason\":null}]}\n\n"
+                    << "data: {\"id\":\"voxt-cpp\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":"
+                    << m.prompt_tokens << ",\"completion_tokens\":" << m.generated_tokens
+                    << ",\"prompt_tokens_details\":{\"cached_tokens\":" << m.kv_reused_tokens << "}}}\n\n"
+                    << "data: [DONE]\n\n";
+                const std::string sse_str = sse.str();
+                const std::string resp =
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nContent-Length: " +
+                    std::to_string(sse_str.size()) + "\r\n" + conn_hdr + sse_str;
+                ok = send_all(cli, resp);
+            } else {
+                std::ostringstream js;
+                js << "{\"id\":\"voxt-cpp\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\""
+                   << json_escape(content)
+                   << "\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":"
+                   << m.prompt_tokens << ",\"completion_tokens\":" << m.generated_tokens
+                   << ",\"prompt_tokens_details\":{\"cached_tokens\":" << m.kv_reused_tokens
+                   << "}},\"voxt_metrics\":{\"prefill_ms\":" << m.prefill_ms
+                   << ",\"decode_ms\":" << m.decode_ms << ",\"total_ms\":" << m.total_ms
+                   << ",\"gen_tok_s\":" << m.gen_tok_s
+                   << ",\"draft_proposed\":" << m.draft_proposed
+                   << ",\"draft_accepted\":" << m.draft_accepted << "}}";
+                const std::string payload = js.str();
+                const std::string resp =
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                    std::to_string(payload.size()) + "\r\n" + conn_hdr + payload;
+                ok = send_all(cli, resp);
+            }
+        } else {
+            const std::string not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n" + conn_hdr;
+            ok = send_all(cli, not_found);
+        }
+
+        if (!ok || client_close) {
+            ::close(cli);
+            return;
+        }
     }
 }
 
@@ -169,115 +300,15 @@ void run_http_server(voxt::PolishEngine &engine, int port) {
         ::close(srv);
         throw std::runtime_error("listen() failed");
     }
-    std::fprintf(stderr, "[voxt_polish_cpp] listening on http://127.0.0.1:%d (pinned_sys_toks=%d, dict_rules=%zu)\n",
+    std::fprintf(stderr, "[voxt_polish_cpp] listening on http://127.0.0.1:%d (pinned_sys_toks=%d, dict_rules=%zu, keepalive=on)\n",
                  port, engine.system_prompt_tokens(), engine.alias_rule_count());
     std::fflush(stderr);
 
+    std::mutex engine_mu;
     while (true) {
         int cli = ::accept(srv, nullptr, nullptr);
         if (cli < 0) continue;
-
-        // Read HTTP request (headers + Content-Length body)
-        std::string req;
-        char buf[8192];
-        size_t header_end = std::string::npos;
-        size_t content_len = 0;
-        while (true) {
-            ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
-            if (n <= 0) break;
-            req.append(buf, static_cast<size_t>(n));
-            if (header_end == std::string::npos) {
-                header_end = req.find("\r\n\r\n");
-                if (header_end != std::string::npos) {
-                    std::string hdrs = req.substr(0, header_end);
-                    for (char &c : hdrs) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                    size_t cl = hdrs.find("content-length:");
-                    if (cl != std::string::npos) {
-                        content_len = static_cast<size_t>(std::strtoull(hdrs.c_str() + cl + 15, nullptr, 10));
-                    }
-                }
-            }
-            if (header_end != std::string::npos && req.size() >= header_end + 4 + content_len) {
-                break;
-            }
-        }
-
-        if (header_end == std::string::npos) {
-            ::close(cli);
-            continue;
-        }
-        const std::string first_line = req.substr(0, req.find("\r\n"));
-        const std::string body = req.substr(header_end + 4, content_len);
-
-        if (first_line.rfind("GET /health", 0) == 0) {
-            const std::string payload = "{\"status\":\"ok\",\"engine\":\"voxt_polish_cpp\"}";
-            const std::string resp =
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
-                std::to_string(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload;
-            send_all(cli, resp);
-            ::close(cli);
-            continue;
-        }
-
-        if (first_line.rfind("POST /completion", 0) == 0) {
-            engine.keepwarm_ping();
-            const std::string payload = "{\"content\":\"ok\",\"stop\":true}";
-            const std::string resp =
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
-                std::to_string(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload;
-            send_all(cli, resp);
-            ::close(cli);
-            continue;
-        }
-
-        if (first_line.rfind("POST /v1/chat/completions", 0) == 0) {
-            std::string user_text = extract_last_user_content(body);
-            bool utter_xml = unwrap_utter_input(user_text);
-            bool want_stream = (body.find("\"stream\":true") != std::string::npos ||
-                                body.find("\"stream\": true") != std::string::npos);
-
-            auto m = engine.polish(user_text);
-            std::string content = utter_xml ? ("<output>" + m.output + "</output>") : m.output;
-
-            if (want_stream) {
-                std::ostringstream sse;
-                sse << "data: {\"id\":\"voxt-cpp\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\""
-                    << json_escape(content)
-                    << "\"},\"finish_reason\":null}]}\n\n"
-                    << "data: {\"id\":\"voxt-cpp\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":"
-                    << m.prompt_tokens << ",\"completion_tokens\":" << m.generated_tokens
-                    << ",\"prompt_tokens_details\":{\"cached_tokens\":" << m.kv_reused_tokens << "}}}\n\n"
-                    << "data: [DONE]\n\n";
-                const std::string sse_str = sse.str();
-                const std::string resp =
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nContent-Length: " +
-                    std::to_string(sse_str.size()) + "\r\nConnection: close\r\n\r\n" + sse_str;
-                send_all(cli, resp);
-            } else {
-                std::ostringstream js;
-                js << "{\"id\":\"voxt-cpp\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\""
-                   << json_escape(content)
-                   << "\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":"
-                   << m.prompt_tokens << ",\"completion_tokens\":" << m.generated_tokens
-                   << ",\"prompt_tokens_details\":{\"cached_tokens\":" << m.kv_reused_tokens
-                   << "}},\"voxt_metrics\":{\"prefill_ms\":" << m.prefill_ms
-                   << ",\"decode_ms\":" << m.decode_ms << ",\"total_ms\":" << m.total_ms
-                   << ",\"gen_tok_s\":" << m.gen_tok_s
-                   << ",\"draft_proposed\":" << m.draft_proposed
-                   << ",\"draft_accepted\":" << m.draft_accepted << "}}";
-                const std::string payload = js.str();
-                const std::string resp =
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
-                    std::to_string(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload;
-                send_all(cli, resp);
-            }
-            ::close(cli);
-            continue;
-        }
-
-        const std::string not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        send_all(cli, not_found);
-        ::close(cli);
+        std::thread(handle_client, cli, std::ref(engine), std::ref(engine_mu)).detach();
     }
 }
 
@@ -301,7 +332,7 @@ void run_bench_jsonl(voxt::PolishEngine &engine, const std::string &jsonl_path, 
     std::ofstream ofs;
     if (!out_jsonl.empty()) ofs.open(out_jsonl);
 
-    std::vector<double> totals, prefills, decodes, tok_s, accs;
+    std::vector<double> totals, prefills, decodes, llama_decodes, samples, drafts, posts, tok_s, accs;
     int64_t tot_gen = 0, tot_steps = 0, tot_prop = 0, tot_acc = 0, tot_reused = 0, tot_prompt = 0;
     int fallbacks = 0;
 
@@ -310,6 +341,10 @@ void run_bench_jsonl(voxt::PolishEngine &engine, const std::string &jsonl_path, 
         totals.push_back(m.total_ms);
         prefills.push_back(m.prefill_ms);
         decodes.push_back(m.decode_ms);
+        llama_decodes.push_back(m.decode_llama_ms);
+        samples.push_back(m.sample_ms);
+        drafts.push_back(m.draft_ms);
+        posts.push_back(m.post_ms);
         if (m.gen_tok_s > 0) tok_s.push_back(m.gen_tok_s);
         if (m.draft_proposed > 0) accs.push_back(static_cast<double>(m.draft_accepted) / m.draft_proposed);
         tot_gen += m.generated_tokens;
@@ -343,11 +378,15 @@ void run_bench_jsonl(voxt::PolishEngine &engine, const std::string &jsonl_path, 
 
     std::printf(
         "{\"rows\":%zu,\"med_total_ms\":%.2f,\"p90_total_ms\":%.2f,"
-        "\"med_prefill_ms\":%.2f,\"med_decode_ms\":%.2f,\"med_tok_s\":%.1f,"
+        "\"med_prefill_ms\":%.2f,\"med_decode_ms\":%.2f,"
+        "\"med_llama_decode_ms\":%.2f,\"med_sample_ms\":%.2f,\"med_draft_ms\":%.3f,\"med_post_ms\":%.2f,"
+        "\"med_tok_s\":%.1f,"
         "\"draft_acc_med_pct\":%.1f,\"draft_acc_all_pct\":%.1f,\"tok_per_step\":%.2f,"
         "\"kv_reuse_pct\":%.1f,\"fallbacks\":%d}\n",
         asr_rows.size(), median(totals), percentile(totals, 0.90),
-        median(prefills), median(decodes), median(tok_s),
+        median(prefills), median(decodes),
+        median(llama_decodes), median(samples), median(drafts), median(posts),
+        median(tok_s),
         100.0 * median(accs), overall_acc, mean_tok_step,
         kv_reuse_pct, fallbacks);
 }

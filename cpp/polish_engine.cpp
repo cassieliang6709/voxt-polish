@@ -23,45 +23,6 @@ double elapsed_ms(Clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 }
 
-// Custom llama_sampler_i that hard-masks banned token IDs (e.g. <think>, </think>) to -INF
-// inside the C++ sampling chain before greedy argmax selection.
-struct TokenBanCtx {
-    std::vector<llama_token> banned;
-};
-
-const char *ban_sampler_name(const llama_sampler *) { return "voxt-think-ban"; }
-
-void ban_sampler_apply(llama_sampler *smpl, llama_token_data_array *cur_p) {
-    auto *ctx = static_cast<TokenBanCtx *>(smpl->ctx);
-    if (!ctx || ctx->banned.empty()) return;
-    for (size_t i = 0; i < cur_p->size; ++i) {
-        for (llama_token b : ctx->banned) {
-            if (cur_p->data[i].id == b) {
-                cur_p->data[i].logit = -std::numeric_limits<float>::infinity();
-            }
-        }
-    }
-}
-
-void ban_sampler_free(llama_sampler *smpl) {
-    delete static_cast<TokenBanCtx *>(smpl->ctx);
-}
-
-llama_sampler_i kTokenBanIface = {
-    /* .name              = */ ban_sampler_name,
-    /* .accept            = */ nullptr,
-    /* .apply             = */ ban_sampler_apply,
-    /* .reset             = */ nullptr,
-    /* .clone             = */ nullptr,
-    /* .free              = */ ban_sampler_free,
-    /* .backend_init      = */ nullptr,
-    /* .backend_accept    = */ nullptr,
-    /* .backend_apply     = */ nullptr,
-    /* .backend_set_input = */ nullptr,
-    /* .backend_reset     = */ nullptr,
-    /* .copy_state        = */ nullptr,
-};
-
 bool is_ascii_alnum(unsigned char c) {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
 }
@@ -188,8 +149,9 @@ void parse_dictionary_json(const std::string &text, std::vector<AliasRule> &rule
                         if (i < text.size() && text[i] == ']') { ++i; break; }
                         if (i < text.size() && text[i] == ',') { ++i; continue; }
                         std::string al = trim_ws(parse_str());
-                        if (al.size() >= 2 && to_lower_ascii(al) != to_lower_ascii(canonical)) {
-                            rules.push_back({al, canonical, is_pure_short_ascii(al)});
+                        std::string al_lower = to_lower_ascii(al);
+                        if (al.size() >= 2 && al_lower != to_lower_ascii(canonical)) {
+                            rules.push_back({al, std::move(al_lower), canonical, is_pure_short_ascii(al)});
                         }
                     }
                 }
@@ -224,6 +186,7 @@ PolishEngine::PolishEngine(EngineConfig cfg) : cfg_(std::move(cfg)) {
         throw std::runtime_error("Failed to load GGUF model: " + cfg_.model_path);
     }
     vocab_ = llama_model_get_vocab(model_);
+    n_vocab_ = llama_vocab_n_tokens(vocab_);
 
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = cfg_.n_ctx;
@@ -243,19 +206,13 @@ PolishEngine::PolishEngine(EngineConfig cfg) : cfg_(std::move(cfg)) {
         throw std::runtime_error("Failed to create llama_context");
     }
 
-    // Build banned-token list (<think>, </think>) for C++ sampler-level hard masking.
+    // Build banned-token list (<think>, </think>) for direct greedy argmax masking.
     for (const char *tag : {"<think>", "</think>"}) {
         auto toks = tokenize(tag, true);
         if (toks.size() == 1) {
             banned_tokens_.push_back(toks[0]);
         }
     }
-
-    auto sparams = llama_sampler_chain_default_params();
-    sampler_ = llama_sampler_chain_init(sparams);
-    auto *ban_ctx = new TokenBanCtx{banned_tokens_};
-    llama_sampler_chain_add(sampler_, llama_sampler_init(&kTokenBanIface, ban_ctx));
-    llama_sampler_chain_add(sampler_, llama_sampler_init_greedy());
 
     if (!cfg_.dict_path.empty()) {
         load_dictionary(cfg_.dict_path);
@@ -269,14 +226,73 @@ PolishEngine::PolishEngine(EngineConfig cfg) : cfg_(std::move(cfg)) {
     sys_tokens_ = tokenize(sys_block, true);
     suffix_tokens_ = tokenize(asst_suffix, true);
 
+    prefill_batch_ = llama_batch_init(std::max<int32_t>(cfg_.n_batch, static_cast<int32_t>(sys_tokens_.size())), 0, 1);
+    step_batch_cap_ = 1 + std::max<int32_t>(0, cfg_.draft_max);
+    step_batch_ = llama_batch_init(step_batch_cap_, 0, 1);
+    ping_batch_ = llama_batch_init(1, 0, 1);
+    batches_initialized_ = true;
+
     init_pinned_system_kv();
 }
 
 PolishEngine::~PolishEngine() {
-    if (sampler_) llama_sampler_free(sampler_);
+    if (batches_initialized_) {
+        llama_batch_free(ping_batch_);
+        llama_batch_free(step_batch_);
+        llama_batch_free(prefill_batch_);
+    }
     if (ctx_) llama_free(ctx_);
     if (model_) llama_model_free(model_);
     llama_backend_free();
+}
+
+void PolishEngine::set_spec(bool enabled, int32_t draft_max) {
+    cfg_.enable_spec = enabled;
+    cfg_.draft_max = draft_max;
+    const int32_t needed = 1 + std::max<int32_t>(0, cfg_.draft_max);
+    if (batches_initialized_ && needed > step_batch_cap_) {
+        llama_batch_free(step_batch_);
+        step_batch_ = llama_batch_init(needed, 0, 1);
+        step_batch_cap_ = needed;
+    }
+}
+
+int32_t PolishEngine::sample_greedy_direct(int32_t logits_idx) const {
+    const float *logits = llama_get_logits_ith(ctx_, logits_idx);
+    if (!logits || n_vocab_ <= 0) {
+        throw std::runtime_error("llama_get_logits_ith returned null");
+    }
+    int32_t best_id = 0;
+    float best_val = logits[0];
+    for (int32_t i = 1; i < n_vocab_; ++i) {
+        if (logits[i] > best_val) {
+            best_val = logits[i];
+            best_id = i;
+        }
+    }
+    for (int32_t b : banned_tokens_) {
+        if (best_id == b) {
+            best_val = -std::numeric_limits<float>::infinity();
+            best_id = 0;
+            for (int32_t i = 0; i < n_vocab_; ++i) {
+                if (logits[i] > best_val) {
+                    bool banned = false;
+                    for (int32_t bk : banned_tokens_) {
+                        if (i == bk) {
+                            banned = true;
+                            break;
+                        }
+                    }
+                    if (!banned) {
+                        best_val = logits[i];
+                        best_id = i;
+                    }
+                }
+            }
+            break;
+        }
+    }
+    return best_id;
 }
 
 std::vector<int32_t> PolishEngine::tokenize(const std::string &text, bool parse_special) const {
@@ -352,34 +368,75 @@ void PolishEngine::keepwarm_ping() {
         reset_to_system_prefix();
     }
     const int32_t ping_pos = kv_len_;
-    llama_batch batch = llama_batch_init(1, 0, 1);
-    batch.n_tokens = 1;
-    batch.token[0] = sys_tokens_.back();
-    batch.pos[0] = ping_pos;
-    batch.n_seq_id[0] = 1;
-    batch.seq_id[0][0] = 0;
-    batch.logits[0] = 1;
-    llama_decode(ctx_, batch);
-    llama_batch_free(batch);
+    ping_batch_.n_tokens = 1;
+    ping_batch_.token[0] = sys_tokens_.back();
+    ping_batch_.pos[0] = ping_pos;
+    ping_batch_.n_seq_id[0] = 1;
+    ping_batch_.seq_id[0][0] = 0;
+    ping_batch_.logits[0] = 1;
+    llama_decode(ctx_, ping_batch_);
     llama_memory_seq_rm(mem, 0, ping_pos, -1);
 }
 
-std::vector<int32_t> PolishEngine::draft_ngram_simple(
+std::vector<int32_t> PolishEngine::draft_ngram_cursor(
     const std::vector<int32_t> &source_tokens,
-    int32_t last_tok,
-    int32_t max_draft) const {
+    const std::vector<int32_t> &generated,
+    int32_t max_draft,
+    int32_t &cursor) const {
     std::vector<int32_t> draft;
-    if (max_draft <= 0 || source_tokens.size() < 2) return draft;
-    // Match the most recent occurrence of last_tok inside the user's ASR tokens (n=1, m=max_draft).
-    for (int32_t idx = static_cast<int32_t>(source_tokens.size()) - 2; idx >= 0; --idx) {
-        if (source_tokens[idx] == last_tok) {
-            for (int32_t k = 1; k <= max_draft && idx + k < static_cast<int32_t>(source_tokens.size()); ++k) {
-                int32_t cand = source_tokens[idx + k];
-                if (llama_vocab_is_eog(vocab_, cand)) break;
-                draft.push_back(cand);
+    const int32_t src_n = static_cast<int32_t>(source_tokens.size());
+    if (max_draft <= 0 || src_n < 2 || generated.empty()) return draft;
+
+    const int32_t last_tok = generated.back();
+    int32_t match_idx = -1;
+
+    // Pass 1: n=2 (bigram) match, searching forward from cursor first, then before cursor.
+    if (generated.size() >= 2) {
+        const int32_t prev_tok = generated[generated.size() - 2];
+        const int32_t start = std::max<int32_t>(1, std::min<int32_t>(cursor, src_n - 1));
+        for (int32_t idx = start; idx < src_n - 1; ++idx) {
+            if (source_tokens[idx - 1] == prev_tok && source_tokens[idx] == last_tok) {
+                match_idx = idx;
+                break;
             }
-            break;
         }
+        if (match_idx < 0) {
+            for (int32_t idx = start - 1; idx >= 1; --idx) {
+                if (source_tokens[idx - 1] == prev_tok && source_tokens[idx] == last_tok) {
+                    match_idx = idx;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Pass 2: n=1 fallback, searching forward from cursor first, then backward from cursor.
+    if (match_idx < 0) {
+        const int32_t start = std::max<int32_t>(0, std::min<int32_t>(cursor, src_n - 1));
+        for (int32_t idx = start; idx < src_n - 1; ++idx) {
+            if (source_tokens[idx] == last_tok) {
+                match_idx = idx;
+                break;
+            }
+        }
+        if (match_idx < 0) {
+            for (int32_t idx = start - 1; idx >= 0; --idx) {
+                if (source_tokens[idx] == last_tok) {
+                    match_idx = idx;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (match_idx >= 0) {
+        draft.reserve(static_cast<size_t>(max_draft));
+        for (int32_t k = 1; k <= max_draft && match_idx + k < src_n; ++k) {
+            int32_t cand = source_tokens[match_idx + k];
+            if (llama_vocab_is_eog(vocab_, cand)) break;
+            draft.push_back(cand);
+        }
+        cursor = match_idx + 1;
     }
     return draft;
 }
@@ -439,10 +496,10 @@ std::string PolishEngine::normalize_cjk_ascii_spacing(const std::string &input) 
 
 std::string PolishEngine::apply_alias_rules(const std::string &input, int *hits_out) const {
     std::string cur = input;
+    std::string lower_cur = to_lower_ascii(cur);
     int hits = 0;
     for (const auto &rule : alias_rules_) {
-        std::string lower_cur = to_lower_ascii(cur);
-        std::string lower_al = to_lower_ascii(rule.alias);
+        const std::string &lower_al = rule.alias_lower;
         size_t pos = 0;
         std::string next;
         bool matched = false;
@@ -472,7 +529,10 @@ std::string PolishEngine::apply_alias_rules(const std::string &input, int *hits_
                 pos = found + 1;
             }
         }
-        if (matched) cur = std::move(next);
+        if (matched) {
+            cur = std::move(next);
+            lower_cur = to_lower_ascii(cur);
+        }
     }
     if (hits_out) *hits_out = hits;
     return cur;
@@ -533,20 +593,17 @@ PolishMetrics PolishEngine::polish(const std::string &asr_text, int32_t max_toke
         int32_t pos = n_keep;
         while (pos < n_prompt) {
             int32_t chunk = std::min<int32_t>(cfg_.n_batch, n_prompt - pos);
-            llama_batch batch = llama_batch_init(chunk, 0, 1);
-            batch.n_tokens = chunk;
+            prefill_batch_.n_tokens = chunk;
             for (int32_t i = 0; i < chunk; ++i) {
-                batch.token[i] = prompt_tokens[pos + i];
-                batch.pos[i] = pos + i;
-                batch.n_seq_id[i] = 1;
-                batch.seq_id[i][0] = 0;
-                batch.logits[i] = (pos + i == n_prompt - 1) ? 1 : 0;
+                prefill_batch_.token[i] = prompt_tokens[pos + i];
+                prefill_batch_.pos[i] = pos + i;
+                prefill_batch_.n_seq_id[i] = 1;
+                prefill_batch_.seq_id[i][0] = 0;
+                prefill_batch_.logits[i] = (pos + i == n_prompt - 1) ? 1 : 0;
             }
-            if (llama_decode(ctx_, batch) != 0) {
-                llama_batch_free(batch);
+            if (llama_decode(ctx_, prefill_batch_) != 0) {
                 throw std::runtime_error("llama_decode failed during prefill");
             }
-            llama_batch_free(batch);
             pos += chunk;
         }
         kv_len_ = n_prompt;
@@ -554,19 +611,18 @@ PolishMetrics PolishEngine::polish(const std::string &asr_text, int32_t max_toke
     }
     m.prefill_ms = elapsed_ms(t_prefill);
 
-    // Decode loop (with optional in-process C++ ngram-simple speculative decoding)
+    // Decode loop (with optional in-process C++ cursor-aware ngram speculative decoding)
     const auto t_decode = Clock::now();
-    llama_sampler_reset(sampler_);
 
     std::vector<int32_t> generated;
     generated.reserve(static_cast<size_t>(max_tokens));
 
-    int32_t cur_tok = llama_sampler_sample(sampler_, ctx_, -1);
+    const auto t_s0 = Clock::now();
+    int32_t cur_tok = sample_greedy_direct(-1);
+    m.sample_ms += elapsed_ms(t_s0);
     int32_t cur_pos = n_prompt;
+    int32_t draft_cursor = 0;
     bool hit_eos = false;
-
-    const int32_t max_batch_tokens = 1 + (cfg_.enable_spec ? cfg_.draft_max : 0);
-    llama_batch step_batch = llama_batch_init(max_batch_tokens, 0, 1);
 
     while (static_cast<int32_t>(generated.size()) < max_tokens) {
         if (llama_vocab_is_eog(vocab_, cur_tok)) {
@@ -578,40 +634,44 @@ PolishMetrics PolishEngine::polish(const std::string &asr_text, int32_t max_toke
             break;
         }
 
+        const auto t_dr = Clock::now();
         std::vector<int32_t> draft;
         if (cfg_.enable_spec && cfg_.draft_max > 0) {
             int32_t remaining = max_tokens - static_cast<int32_t>(generated.size());
             int32_t cap = std::min<int32_t>(cfg_.draft_max, std::max<int32_t>(0, remaining - 1));
             if (cap > 0) {
-                draft = draft_ngram_simple(user_tokens, cur_tok, cap);
+                draft = draft_ngram_cursor(user_tokens, generated, cap, draft_cursor);
             }
         }
+        m.draft_ms += elapsed_ms(t_dr);
 
         const int32_t n_draft = static_cast<int32_t>(draft.size());
         m.draft_proposed += n_draft;
         m.decode_steps += 1;
 
-        step_batch.n_tokens = 1 + n_draft;
-        step_batch.token[0] = cur_tok;
-        step_batch.pos[0] = cur_pos;
-        step_batch.n_seq_id[0] = 1;
-        step_batch.seq_id[0][0] = 0;
-        step_batch.logits[0] = 1;
+        step_batch_.n_tokens = 1 + n_draft;
+        step_batch_.token[0] = cur_tok;
+        step_batch_.pos[0] = cur_pos;
+        step_batch_.n_seq_id[0] = 1;
+        step_batch_.seq_id[0][0] = 0;
+        step_batch_.logits[0] = 1;
         for (int32_t j = 0; j < n_draft; ++j) {
-            step_batch.token[1 + j] = draft[j];
-            step_batch.pos[1 + j] = cur_pos + 1 + j;
-            step_batch.n_seq_id[1 + j] = 1;
-            step_batch.seq_id[1 + j][0] = 0;
-            step_batch.logits[1 + j] = 1;
+            step_batch_.token[1 + j] = draft[j];
+            step_batch_.pos[1 + j] = cur_pos + 1 + j;
+            step_batch_.n_seq_id[1 + j] = 1;
+            step_batch_.seq_id[1 + j][0] = 0;
+            step_batch_.logits[1 + j] = 1;
         }
 
-        if (llama_decode(ctx_, step_batch) != 0) {
-            llama_batch_free(step_batch);
+        const auto t_ld = Clock::now();
+        if (llama_decode(ctx_, step_batch_) != 0) {
             throw std::runtime_error("llama_decode failed during generation");
         }
+        m.decode_llama_ms += elapsed_ms(t_ld);
 
         // Verify cur_tok's next token (at batch idx 0), then each draft token greedily.
-        int32_t next_tok = llama_sampler_sample(sampler_, ctx_, 0);
+        const auto t_sp = Clock::now();
+        int32_t next_tok = sample_greedy_direct(0);
         int32_t accepted = 0;
         while (accepted < n_draft) {
             if (llama_vocab_is_eog(vocab_, next_tok)) {
@@ -624,7 +684,12 @@ PolishMetrics PolishEngine::polish(const std::string &asr_text, int32_t max_toke
             generated.push_back(next_tok);
             ++accepted;
             ++m.draft_accepted;
-            next_tok = llama_sampler_sample(sampler_, ctx_, accepted);
+            next_tok = sample_greedy_direct(accepted);
+        }
+        m.sample_ms += elapsed_ms(t_sp);
+
+        if (n_draft > 0) {
+            draft_cursor = std::min<int32_t>(static_cast<int32_t>(user_tokens.size()), draft_cursor + accepted);
         }
 
         // Roll back rejected draft KV entries (keep positions [0, cur_pos + 1 + accepted)).
@@ -639,14 +704,14 @@ PolishMetrics PolishEngine::polish(const std::string &asr_text, int32_t max_toke
         cur_tok = next_tok;
     }
 
-    llama_batch_free(step_batch);
     m.decode_ms = elapsed_ms(t_decode);
     m.generated_tokens = static_cast<int32_t>(generated.size());
     if (m.decode_ms > 0.0 && m.generated_tokens > 0) {
         m.gen_tok_s = static_cast<double>(m.generated_tokens) / (m.decode_ms / 1000.0);
     }
 
-    // Detokenize
+    // Detokenize + postprocess
+    const auto t_post = Clock::now();
     std::string raw;
     raw.reserve(generated.size() * 4);
     for (int32_t tok : generated) {
@@ -681,6 +746,7 @@ PolishMetrics PolishEngine::polish(const std::string &asr_text, int32_t max_toke
             out = deterministic_fallback(pre_text);
         }
     }
+    m.post_ms = elapsed_ms(t_post);
 
     m.output = out;
     m.total_ms = elapsed_ms(t_start);
