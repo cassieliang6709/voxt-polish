@@ -30,6 +30,13 @@ _PROMPT_FILE = Path(__file__).parent / "prompts" / "sft_system.txt"
 SYSTEM_PROMPT = _PROMPT_FILE.read_text(encoding="utf-8").strip() if _PROMPT_FILE.exists() else DEFAULT_SYSTEM_PROMPT
 
 
+def strip_glossary_prefix(text: str) -> str:
+    end = text.find("</glossary>")
+    if text.startswith("<glossary>") and end != -1:
+        return text[end + len("</glossary>"):].strip()
+    return text
+
+
 def load_and_split(pairs_path: str, val_size: int = 40):
     raw = [json.loads(line) for line in Path(pairs_path).read_text(encoding="utf-8").splitlines() if line.strip()]
     cleaned = []
@@ -40,7 +47,8 @@ def load_and_split(pairs_path: str, val_size: int = 40):
         if not asr or not typ:
             dropped += 1
             continue
-        ratio = len(typ) / max(1, len(asr))
+        asr_body = strip_glossary_prefix(asr)
+        ratio = len(typ) / max(1, len(asr_body))
         if ratio > 2.0 or ratio < 0.3:
             dropped += 1
             continue
@@ -172,9 +180,15 @@ def main():
     ap.add_argument("--grad-accum", type=int, default=8)
     ap.add_argument("--val-size", type=int, default=40)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--system-prompt-file", help="Optional custom system prompt file (defaults to prompts/sft_system.txt)")
     ap.add_argument("--eval-each-epoch", action="store_true", help="Evaluate after every epoch and save best checkpoint")
     ap.add_argument("--skip-base-eval", action="store_true", help="Skip zero-shot baseline evaluation")
     args = ap.parse_args()
+
+    global SYSTEM_PROMPT
+    if args.system_prompt_file:
+        SYSTEM_PROMPT = Path(args.system_prompt_file).read_text(encoding="utf-8").strip()
+        print(f"Using custom SYSTEM_PROMPT from {args.system_prompt_file} ({len(SYSTEM_PROMPT)} chars)", flush=True)
 
     torch.manual_seed(args.seed)
     out_dir = Path(args.out_dir)

@@ -1,5 +1,6 @@
 # Private personal dictation data, recordings, logs, and fine-tuned weights (NEVER commit)
 typeless-data/
+data_v*/
 backup/
 models/
 bench2083/
