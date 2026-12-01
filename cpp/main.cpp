@@ -131,19 +131,50 @@ std::string extract_last_user_content(const std::string &body) {
     return last_user;
 }
 
+// Extract first <glossary>...</glossary> block (inclusive) if present, and remove it from text.
+std::string extract_glossary_block(std::string &text) {
+    const std::string open_tag = "<glossary>";
+    const std::string close_tag = "</glossary>";
+    size_t a = text.find(open_tag);
+    if (a == std::string::npos) return "";
+    size_t b = text.find(close_tag, a + open_tag.size());
+    if (b == std::string::npos) return "";
+    std::string block = text.substr(a, (b + close_tag.size()) - a);
+    text.erase(a, (b + close_tag.size()) - a);
+    return block;
+}
+
+void trim_ascii_ws(std::string &text) {
+    while (!text.empty() && (text.front() == '\n' || text.front() == '\r' || text.front() == ' ' || text.front() == '\t'))
+        text.erase(text.begin());
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r' || text.back() == ' ' || text.back() == '\t'))
+        text.pop_back();
+}
+
 // Strip Utter's <input>...</input> wrapper if present; return whether Utter XML mode is active.
+// Preserves <glossary>...</glossary> prefix when non-empty body exists (for v7+ glossary-aware models),
+// and unwraps <instruction>...</instruction> fallback so XML tags never leak into output.
 bool unwrap_utter_input(std::string &text) {
+    std::string glossary = extract_glossary_block(text);
+    bool utter_xml = false;
     size_t a = text.find("<input>");
     size_t b = text.rfind("</input>");
     if (a != std::string::npos && b != std::string::npos && b > a + 7) {
         text = text.substr(a + 7, b - (a + 7));
-        while (!text.empty() && (text.front() == '\n' || text.front() == '\r' || text.front() == ' '))
-            text.erase(text.begin());
-        while (!text.empty() && (text.back() == '\n' || text.back() == '\r' || text.back() == ' '))
-            text.pop_back();
-        return true;
+        utter_xml = true;
+    } else {
+        size_t ia = text.find("<instruction>");
+        size_t ib = text.rfind("</instruction>");
+        if (ia != std::string::npos && ib != std::string::npos && ib > ia + 13) {
+            text = text.substr(ia + 13, ib - (ia + 13));
+        }
     }
-    return false;
+    trim_ascii_ws(text);
+    if (text.empty()) return utter_xml;
+    if (!glossary.empty()) {
+        text = glossary + "\n\n" + text;
+    }
+    return utter_xml;
 }
 
 bool send_all(int fd, const std::string &data) {
@@ -231,8 +262,8 @@ void handle_client(int cli, voxt::PolishEngine &engine, std::mutex &engine_mu) {
             bool want_stream = (body.find("\"stream\":true") != std::string::npos ||
                                 body.find("\"stream\": true") != std::string::npos);
 
-            voxt::PolishMetrics m;
-            {
+            voxt::PolishMetrics m{};
+            if (!user_text.empty()) {
                 std::lock_guard<std::mutex> lock(engine_mu);
                 m = engine.polish(user_text);
             }
