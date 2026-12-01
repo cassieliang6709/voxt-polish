@@ -1,4 +1,5 @@
 #include "polish_engine.hpp"
+#include "number_harness.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -584,7 +585,15 @@ PolishMetrics PolishEngine::polish(const std::string &asr_text, int32_t max_toke
     const auto t_start = Clock::now();
     PolishMetrics m;
 
-    const std::string pre_text = apply_alias_rules(asr_text);
+    // Unambiguous Chinese numerals become digits before the model sees them:
+    // the 0.6B model misreads some (上午十一点 -> 10 点) but copies digits.
+    std::string pre_text = apply_alias_rules(asr_text);
+    bool numbers_normalized = false;
+    if (cfg_.enable_postprocess && !skip_number_norm_) {
+        std::string normalized = normalize_cn_numbers(pre_text);
+        numbers_normalized = normalized != pre_text;
+        pre_text = std::move(normalized);
+    }
     const std::vector<int32_t> user_tokens = tokenize(pre_text, false);
 
     // Build full prompt tokens: pinned sys_tokens_ + user_tokens + suffix_tokens_.
@@ -783,6 +792,18 @@ PolishMetrics PolishEngine::polish(const std::string &asr_text, int32_t max_toke
             m.fallback_reason = "over_expand";
         } else if (asr_cp >= 40 && out_cp < static_cast<size_t>(asr_cp * 0.55)) {
             m.fallback_reason = "under_drop";
+        } else if (!output_numbers_supported(pre_text, out)) {
+            m.fallback_reason = "number_not_in_input";
+        }
+        if (m.fallback_reason == "number_not_in_input" && numbers_normalized) {
+            // The rewritten digits can also push the model off course (a date
+            // appears from nowhere); give it the original wording once.
+            const double first_ms = elapsed_ms(t_start);
+            skip_number_norm_ = true;
+            PolishMetrics retry = polish(asr_text, max_tokens);
+            skip_number_norm_ = false;
+            retry.total_ms += first_ms;
+            if (!retry.fell_back) return retry;
         }
         if (!m.fallback_reason.empty()) {
             m.fell_back = true;

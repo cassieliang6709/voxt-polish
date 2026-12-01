@@ -14,6 +14,7 @@ set(LLAMA_PREFIX "/opt/homebrew/opt/llama.cpp" CACHE PATH "Path to llama.cpp ins
 
 add_executable(voxt_polish_cpp
     polish_engine.cpp
+    number_harness.cpp
     main.cpp
 )
 target_compile_options(voxt_polish_cpp PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
@@ -42,3 +43,6 @@ else()
         INSTALL_RPATH "${LLAMA_PREFIX}/lib"
     )
 endif()
+
+add_executable(number_harness_test number_harness.cpp number_harness_test.cpp)
+target_compile_options(number_harness_test PRIVATE -Wall -Wextra)

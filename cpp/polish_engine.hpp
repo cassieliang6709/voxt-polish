@@ -84,6 +84,8 @@ public:
     static std::string deterministic_fallback(const std::string &asr_cleaned);
 
 private:
+    // Set while polish() retries without Chinese-numeral normalization.
+    bool skip_number_norm_ = false;
     std::vector<int32_t> tokenize(const std::string &text, bool parse_special) const;
     std::string token_to_piece(int32_t tok) const;
     int32_t sample_greedy_direct(int32_t logits_idx) const;
