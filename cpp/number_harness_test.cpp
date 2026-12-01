@@ -55,6 +55,19 @@ int main() {
         {"百分之二十", "20%", true},
         {"提前十分钟进房间", "提前 10 分钟进房间", true},
         {"吞吐快了很多", "吞吐快了 20%。", false},
+        {"第一件事是提交文件然后是测试", "今天有几件事：\n\n1. 提交文件\n2. 测试", true},
+        {"先提交然后测试", "1、提交\n2、测试", true},
+        {"先提交然后测试", "提交 1.5 倍", false},
+        {"先提交然后测试", "共 3. 个", false},
+        {"dinner reservation for Friday at 7:30 pm for four people", "dinner reservation for Friday at 7:30 pm for 4 people.", true},
+        {"held the last batch for three days", "held the last batch for 3 days.", true},
+        {"twenty-five dollars and two hundred and fifty items", "$25 and 250 items.", true},
+        {"meet at seven thirty or half past eight", "meet at 7:30 or 8:30.", true},
+        {"in the third quarter", "in Q3.", true},
+        {"check before Friday", "check 4 Friday.", false},
+        {"someone called", "1 person called.", false},
+        {"reservation for four people", "reservation for 5 people.", false},
+        {"twenty-five dollars", "5 dollars.", false},
     };
     for (const auto &c : checks) {
         std::string bad;

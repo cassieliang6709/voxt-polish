@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace voxt {
@@ -83,6 +84,127 @@ bool is_numeral(char32_t c) { return digit_value(c) >= 0 || unit_value(c) > 0; }
 bool is_ascii_digit(char32_t c) { return c >= U'0' && c <= U'9'; }
 
 bool is_ascii_letter(char32_t c) { return (c >= U'A' && c <= U'Z') || (c >= U'a' && c <= U'z'); }
+
+char to_ascii_lower(char32_t c) {
+    if (c >= U'A' && c <= U'Z') return static_cast<char>(c - U'A' + U'a');
+    return static_cast<char>(c);
+}
+
+// Extracts one English number expression (e.g. "four", "twenty-five", "two hundred and fifty",
+// "third", "half") starting on an ASCII word boundary at `pos`. Inserts its integer value into
+// `allowed` and returns the index after the consumed span (or `pos` if `pos` is not a number word).
+size_t collect_en_numbers(const std::u32string &in, size_t pos, std::set<long long> &allowed) {
+    if (pos >= in.size() || !is_ascii_letter(in[pos])) return pos;
+    if (pos > 0 && is_ascii_letter(in[pos - 1])) return pos;
+
+    enum Kind { kOnes, kTeens, kTens, kScale, kStandalone };
+    struct WordInfo { long long val; Kind kind; };
+    static const std::unordered_map<std::string, WordInfo> kWords = {
+        {"zero", {0, kStandalone}},
+        {"one", {1, kOnes}},          {"two", {2, kOnes}},          {"three", {3, kOnes}},
+        {"four", {4, kOnes}},         {"five", {5, kOnes}},         {"six", {6, kOnes}},
+        {"seven", {7, kOnes}},        {"eight", {8, kOnes}},        {"nine", {9, kOnes}},
+        {"ten", {10, kTeens}},        {"eleven", {11, kTeens}},     {"twelve", {12, kTeens}},
+        {"thirteen", {13, kTeens}},   {"fourteen", {14, kTeens}},   {"fifteen", {15, kTeens}},
+        {"sixteen", {16, kTeens}},    {"seventeen", {17, kTeens}},  {"eighteen", {18, kTeens}},
+        {"nineteen", {19, kTeens}},
+        {"twenty", {20, kTens}},      {"thirty", {30, kTens}},      {"forty", {40, kTens}},
+        {"fifty", {50, kTens}},       {"sixty", {60, kTens}},       {"seventy", {70, kTens}},
+        {"eighty", {80, kTens}},      {"ninety", {90, kTens}},
+        {"hundred", {100, kScale}},   {"thousand", {1000, kScale}}, {"million", {1000000, kScale}},
+        {"dozen", {12, kStandalone}}, {"once", {1, kStandalone}},   {"twice", {2, kStandalone}},
+        {"half", {30, kStandalone}},  // matches Chinese 半 -> 30 (e.g. "half past seven" -> "7:30")
+        {"first", {1, kStandalone}},  {"second", {2, kStandalone}}, {"third", {3, kStandalone}},
+        {"fourth", {4, kStandalone}}, {"fifth", {5, kStandalone}},  {"sixth", {6, kStandalone}},
+        {"seventh", {7, kStandalone}},{"eighth", {8, kStandalone}}, {"ninth", {9, kStandalone}},
+        {"tenth", {10, kStandalone}}, {"eleventh", {11, kStandalone}},
+        {"twelfth", {12, kStandalone}},{"twentieth", {20, kStandalone}},
+        {"thirtieth", {30, kStandalone}},
+    };
+
+    auto read_word = [&](size_t start, size_t &end_out) -> std::string {
+        std::string w;
+        size_t k = start;
+        while (k < in.size() && is_ascii_letter(in[k])) {
+            w.push_back(to_ascii_lower(in[k]));
+            ++k;
+        }
+        end_out = k;
+        return w;
+    };
+
+    size_t w_end = pos;
+    const auto first_it = kWords.find(read_word(pos, w_end));
+    if (first_it == kWords.end()) return pos;
+    if (first_it->second.kind == kStandalone) {
+        allowed.insert(first_it->second.val);
+        return w_end;
+    }
+
+    long long total = 0;
+    long long current = 0;
+    size_t cur = pos;
+    size_t last_consumed = pos;
+    bool consumed_any = false;
+    bool has_ones_or_teens = false;
+    bool has_tens = false;
+    long long last_scale = 0;
+
+    while (cur < in.size()) {
+        size_t scan = cur;
+        if (consumed_any) {
+            while (scan < in.size() && (in[scan] == U' ' || in[scan] == U'-')) ++scan;
+            if (scan >= in.size() || !is_ascii_letter(in[scan])) break;
+        }
+        size_t next_end = scan;
+        const std::string word = read_word(scan, next_end);
+        if (consumed_any && word == "and" && last_scale >= 100) {
+            size_t peek = next_end;
+            while (peek < in.size() && (in[peek] == U' ' || in[peek] == U'-')) ++peek;
+            size_t peek_end = peek;
+            const auto pit = kWords.find(read_word(peek, peek_end));
+            if (pit == kWords.end() || pit->second.kind == kStandalone) break;
+            cur = next_end;
+            continue;
+        }
+        const auto it = kWords.find(word);
+        if (it == kWords.end() || it->second.kind == kStandalone) break;
+        const WordInfo info = it->second;
+
+        if (info.kind == kOnes) {
+            if (has_ones_or_teens) break;  // "five six" -> two separate numbers
+            current += info.val;
+            has_ones_or_teens = true;
+        } else if (info.kind == kTeens) {
+            if (has_ones_or_teens || has_tens) break;
+            current += info.val;
+            has_ones_or_teens = true;
+        } else if (info.kind == kTens) {
+            if (has_ones_or_teens || has_tens) break;  // "seven thirty" -> 7 and 30, not 37
+            current += info.val;
+            has_tens = true;
+        } else {  // kScale
+            if (info.val == 100) {
+                if (last_scale == 100) break;
+                current = (current == 0 ? 1 : current) * 100;
+            } else {
+                if (last_scale >= info.val) break;
+                total += (current == 0 ? 1 : current) * info.val;
+                current = 0;
+            }
+            last_scale = info.val;
+            has_ones_or_teens = false;
+            has_tens = false;
+        }
+        consumed_any = true;
+        last_consumed = next_end;
+        cur = next_end;
+    }
+    if (consumed_any) {
+        allowed.insert(total + current);
+    }
+    return last_consumed;
+}
 
 struct Parsed {
     size_t end = 0;           // one past the last consumed codepoint
@@ -240,6 +362,11 @@ bool output_numbers_supported(const std::string &input, const std::string &outpu
             continue;
         }
         if (in[i] == U'半') allowed.insert(30);
+        const size_t en_end = collect_en_numbers(in, i, allowed);
+        if (en_end > i) {
+            i = en_end;
+            continue;
+        }
         ++i;
     }
     const std::u32string out = decode(output);
@@ -248,6 +375,8 @@ bool output_numbers_supported(const std::string &input, const std::string &outpu
             ++i;
             continue;
         }
+        size_t line_start = i;
+        while (line_start > 0 && (out[line_start - 1] == U' ' || out[line_start - 1] == U'\t')) --line_start;
         long long v = 0;
         size_t j = i;
         std::string text;
@@ -260,6 +389,15 @@ bool output_numbers_supported(const std::string &input, const std::string &outpu
             } else {
                 break;
             }
+        }
+        // A list marker the model added ("1. ", "2、") is formatting, not a fact.
+        const bool at_line_start = line_start == 0 || out[line_start - 1] == U'\n';
+        const bool marker_follows =
+            j < out.size() && (out[j] == U'、' || out[j] == U')' || out[j] == U'）' ||
+                               (out[j] == U'.' && (j + 1 >= out.size() || !is_ascii_digit(out[j + 1]))));
+        if (at_line_start && marker_follows && text.size() <= 2) {
+            i = j;
+            continue;
         }
         if (!allowed.count(v)) {
             if (offending) *offending = text;
