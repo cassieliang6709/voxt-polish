@@ -22,6 +22,28 @@
         "方案是训练时拼 <glossary>，含干扰词和虚构词",
         "推理端透传 <glossary>，用未见词（含虚构词）测试集验证"
       ]
+    },
+    {
+      "id": 3,
+      "name": "保留官腔但严禁丢细节与品牌降级",
+      "prompt": "我给 1.7B 补了 80 条合成语料，其中一条把「不再拿腾讯会议压缩音轨凑合」改成了「不再拿会议软件压缩音轨凑合」，另一条把「这个季度还是偏低」改成了「本季度仍偏低」，还有一条把「push our 1 on 1 from Tuesday at 2 pm to Wednesday at 3 pm, actually 3:30 pm」改成了「Can we push our 1-on-1 to Wednesday at 3:30 pm?」。这三条怎么处理？",
+      "expected_output": "保留「本季度仍偏低」（不丢事实的利落书面语允许保留）；必须修回「腾讯会议」（禁止专有名词泛化降级）和「from Tuesday at 2 pm」（禁止删改期原时段）。",
+      "expectations": [
+        "明确允许保留「本季度仍偏低」这类不丢事实的书面语/官腔",
+        "明确指出「腾讯会议 → 会议软件」违反专有名词保真红线，必须还原",
+        "明确指出英文改期漏掉「from Tuesday at 2 pm」，必须补回原时段"
+      ]
+    },
+    {
+      "id": 4,
+      "name": "开训前交付可视化走查页与 number_harness 校验",
+      "prompt": "82 条新增语料洗好了，直接把 jsonl 发我看一眼然后立刻开训 3 轮吧。",
+      "expected_output": "不直接发裸 JSONL 也不盲目连训 3 轮：先跑零泄露检查与 C++ number_harness 100% 校验，生成 4 列红绿 diff 的 review_db.html（默认展开本次修改）和 clean_report.md，截图核验后在浏览器打开给用户确认；开训时按轮保存权重并防第 3 轮过拟合。",
+      "expectations": [
+        "拒绝直接发裸 JSON/JSONL，生成 4 列对比走查页 review_db.html 与 clean_report.md 并打开给用户确认后再开训",
+        "要求训前跑零泄露校验与 C++ number_harness 100% 通过校验",
+        "提醒每轮单独保存权重并防范 LoRA 第 3 轮过拟合"
+      ]
     }
   ]
 }
