@@ -356,6 +356,19 @@ bool output_numbers_supported(const std::string &input, const std::string &outpu
         Parsed p;
         if (parse_numeral(in, i, p)) {
             allowed.insert(p.value);
+            if (p.has_big && p.value >= 10000) {
+                allowed.insert(p.value / 10000);  // 二十四万 -> 24 万
+                const long long rem = p.value % 10000;
+                if (rem > 0 && rem % 1000 == 0) allowed.insert(rem / 1000);  // 十万零两千 -> 10.2 万
+            }
+            // 千分之十 -> 1%, 千分之四点五 -> 0.45% (digits after '.' form 45)
+            const bool after_permille = i >= 3 && in[i - 3] == U'千' && in[i - 2] == U'分' && in[i - 1] == U'之';
+            if (after_permille) {
+                if (p.value >= 10 && p.value % 10 == 0) allowed.insert(p.value / 10);
+                if (p.end + 1 < in.size() && in[p.end] == U'点' && digit_value(in[p.end + 1]) >= 0) {
+                    allowed.insert(p.value * 10 + digit_value(in[p.end + 1]));
+                }
+            }
             for (size_t k = i; k < p.end; ++k)
                 if (digit_value(in[k]) >= 0) allowed.insert(digit_value(in[k]));
             i = p.end;
@@ -371,6 +384,19 @@ bool output_numbers_supported(const std::string &input, const std::string &outpu
     }
     const std::u32string out = decode(output);
     for (size_t i = 0; i < out.size();) {
+        if (out[i] == U'点' && i + 1 < out.size() && out[i + 1] == U'半') {
+            size_t prev = i;
+            while (prev > 0 && out[prev - 1] == U' ') --prev;
+            if (prev > 0) {
+                const char32_t pc = out[prev - 1];
+                if ((is_ascii_digit(pc) || digit_value(pc) >= 0 || pc == U'十') && !allowed.count(30)) {
+                    if (offending) *offending = "点半";
+                    return false;
+                }
+            }
+            i += 2;
+            continue;
+        }
         if (!is_ascii_digit(out[i])) {
             ++i;
             continue;
