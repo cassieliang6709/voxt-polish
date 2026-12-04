@@ -1,6 +1,6 @@
 # voxt-polish
 
-End-to-end on-device voice-dictation polishing stack for Apple Silicon: data curation & PII scrubbing, full-parameter bf16 SFT of `Qwen3-0.6B` with P0 entity-preservation early stopping, 3-tier GGUF behavioral train-inference parity gate, a zero-Python **C++20 embedded `libllama` runtime**, **pure C++ Apple Accelerate (AMX)** & **CoreML (ANE)** Silero VAD v6 offloading, and **`Qwen3-ASR-0.6B` DFlash** speculative decoding benchmarks.
+End-to-end on-device voice-dictation polishing stack for Apple Silicon: data curation and privacy review, full-parameter bf16 SFT of `Qwen3-0.6B` with P0 entity-preservation early stopping, 3-tier GGUF behavioral train-inference parity gate, a zero-Python **C++20 embedded `libllama` runtime**, **pure C++ Apple Accelerate (AMX)** & **CoreML (ANE)** Silero VAD v6 offloading, and **`Qwen3-ASR-0.6B` DFlash** speculative decoding benchmarks.
 
 > **Privacy & Weight Distribution Note:** This public repository contains **all source code, prompt templates, synthetic datasets (`examples/`), and anonymized aggregate metrics** — ready to clone, build, and run directly. Personal dictation corpora, raw recordings, personal dictionaries, logs, and personal fine-tuned weights are excluded via `.gitignore` (see [Quick Start](#quick-start) below to run immediately with any public Hugging Face `Qwen3` GGUF or train your own on `examples/`).
 
@@ -121,8 +121,8 @@ swiftc -O apple_silicon/ane_vad_bench_b32.swift -o apple_silicon/ane_vad_bench_b
 | Zero-shot `Qwen3-0.6B` | 0.0726 | 79.7% (47/59) | 0 | 0 / 30 | 75% answered as chatbot or translated |
 | Run 1 (325 raw pairs, 4 ep) | 0.8217 | 96.6% (57/59) | 26 | 0 / 0 | Heavy filler retention; `JD -> JIRA` error |
 | Run 2 (324 clean pairs, 4 ep) | 0.8193 | 91.5% (54/59) | 3 (-88.5%) | 0 / 0 | Overfit at ep 4: 3 entity/clause regressions |
-| Run 3 Best (PII-scrubbed 324 + 24 synthetic anchors, Ep 2) | 0.8316 | 100.0% (59/59) | 4 | 0 / 0 | Zero P0 entity errors; unseen self-correction 1/10 |
-| **Run 4 Best (PII-scrubbed 324 + 50 anchors incl. self-correction, Ep 1)** | **0.8362** | **100.0% (59/59)** | **3** | **0 / 0** | **Unseen self-correction jumped 1/10 -> 7/10** |
+| Run 3 Best (324 real + 24 synthetic anchors, Ep 2) | 0.8316 | 100.0% (59/59) | 4 | 0 / 0 | Zero P0 entity errors; unseen self-correction 1/10 |
+| **Run 4 Best (324 real + 50 anchors incl. self-correction, Ep 1)** | **0.8362** | **100.0% (59/59)** | **3** | **0 / 0** | **Unseen self-correction jumped 1/10 -> 7/10** |
 
 Run 3 per-epoch curve (proving why training loss alone misleads on small datasets):
 - Epoch 1 (`loss=0.9760`): `sim=0.8265`, `P0-Preserve=98.3%`, `under_drops=0`
